@@ -6,3 +6,6 @@
 * **Version DOI (v1.0.1):** https://doi.org/10.5281/zenodo.24477680
 * **Author:** Jurij Polikarpov
 * **Date:** November 2026
+
+© 2026 Юрий Поликарпов.
+
