@@ -20,6 +20,8 @@ import os
 import math
 import numpy as np
 import cv2
+import queue
+from std_msgs.msg import String
 from PIL import Image as PILImage
 # loadPrcFileData("", "notify-level-display debug")
 # loadPrcFileData("", "textures-power-2 none")
@@ -58,7 +60,7 @@ class PandaRenderer(ShowBase):
     # Разрешение подложки пола: 512 пикселей на 1 метр лабиринта (1 пиксель = 2 мм)
     SCALE_M_TO_PX = 512.0
     #def __init__(self):
-    def __init__(self, ros_node_ref, cam_w, cam_h, walls, road_sgn_poses, road_sgn_files, maze_height, maze_width, all_lines, aruco_markers, sign_w, sign_h, aruco_w, aruco_h):
+    def __init__(self, ros_node_ref, cam_w, cam_h, walls, road_sgn_poses, road_sgn_files, maze_height, maze_width, all_lines, aruco_markers, sign_w, sign_h, aruco_w, aruco_h, tl_w, tl_h, tl_z, tl_poses):
         # 1. ХАК ДЛЯ СИСТЕМНЫХ ПУТЕЙ PANDA3D (Принудительно подтягиваем встроенные модели)
         import os
         import panda3d
@@ -106,7 +108,7 @@ class PandaRenderer(ShowBase):
 
 
         # Настройка линзы: FOV 120° и ближняя плоскость 1 см, чтобы пол не резался
-        self.cam.node().getLens().setFov(120.0)
+        self.cam.node().getLens().setFov(80.0)
         self.cam.node().getLens().setAspectRatio(self.cam_width / self.cam_height)
         self.cam.node().getLens().setNearFar(0.01, 100.0)
         self.scene = self.loader.loadModel("models/box")
@@ -266,6 +268,7 @@ class PandaRenderer(ShowBase):
                     by = w_y1 - half_th
                     sticker.setPos(bx, by - half_th - gap, z_pos)
                     sticker.setHpr(0, 0, 0)
+                sticker.setLightOff(1)
                     
         except Exception as e:
             print(f"Ошибка 3D-рендеринга наклеек ArUco: {e}")
@@ -295,7 +298,14 @@ class PandaRenderer(ShowBase):
                 sign_tex = Texture()
                 texture_path = os.path.join(pkg_dir, 'textures', img_filename)
                 success = sign_tex.read(texture_path)
-                
+                #print(f"Предупреждение: Файл текстуры {texture_path} !")
+
+                if success:
+                    # Меняем местами каналы R (0) и B (2) в сыром буфере памяти
+                    data = bytearray(sign_tex.getRamImage())
+                    step = sign_tex.getNumComponents()
+                    data[0::step], data[2::step] = data[2::step], data[0::step]
+                    sign_tex.setRamImage(data)
                 # Если файл картинки не найден в папке textures/, создаем резервную серую заглушку
                 if not success:
                     print(f"Предупреждение: Файл текстуры textures/{img_filename} не найден!")
@@ -355,7 +365,133 @@ class PandaRenderer(ShowBase):
                     by = w_y1 - half_th
                     sticker.setPos(bx, by - half_th - gap, z_pos)
                     sticker.setHpr(0, 0, 0)
+                sticker.setLightOff(1)
                 
+        except Exception as e:
+            print(f"Ошибка 3D-рендеринга файлов дорожных знаков: {e}")
+        self.taskMgr.add(self.panda_render_task, "PandaRenderTask")
+
+        # --- 4.5. НАКЛЕИВАНИЕ сигналов светофора ---
+        try:
+            # Считаем, сколько светофоров у нас задано в массиве позиций
+            #from ament_index_python.packages import get_package_share_directory
+            #pkg_dir = get_package_share_directory('moebius_mock')
+
+            tl_files = {
+                "red": "tl_red.png",
+                "red_yellow": "tl_red_yellow.png",
+                "green": "tl_green.png",
+                "yellow": "tl_yellow.png",
+                "off": "tl_off.png",
+            }
+            self.tl_textures = {}
+            for state_name, img_filename in tl_files.items():
+                tex = Texture()
+                texture_path = os.path.join(pkg_dir, 'textures', img_filename)
+                if not tex.read(texture_path):
+                    print(f"Предупреждение: Файл текстуры textures/{img_filename} не найден!")
+                    tex.setup2dTexture(12, 36, Texture.T_unsigned_byte, Texture.F_rgb)
+                    tex.setClearColor(Vec4(0.3, 0.3, 0.3, 1))
+                    tex.clear()
+                else:
+                    # Исправляем инверсию каналов R и B, чтобы красный оставался красным
+                    data = bytearray(tex.getRamImage())
+                    step = tex.getNumComponents()
+                    data[0::step], data[2::step] = data[2::step], data[0::step]
+                    tex.setRamImage(data)
+                self.tl_textures[state_name] = tex
+
+            self.traffic_lights = {}  # {idx: {"x": [sticker_1, sticker_2], "y": [sticker_3, sticker_4]}}
+
+            num_tl = len(tl_poses) // 2
+
+            for idx in range(num_tl):
+                # Извлекаем двойку чисел для текущего знака
+                tlx = tl_poses[idx * 2]
+                tly = tl_poses[idx * 2 + 1]
+                #
+                # img_filename = "tl_off.png"
+                #
+                # # Загружаем битовый файл текстуры знака напрямую по переданному имени файла
+                # tl_tex = Texture()
+                # texture_path = os.path.join(pkg_dir, 'textures', img_filename)
+                # success = tl_tex.read(texture_path)
+                #
+                # # Если файл картинки не найден в папке textures/, создаем резервную серую заглушку
+                # if not success:
+                #     print(f"Предупреждение: Файл текстуры textures/{img_filename} не найден!")
+                #     tl_tex.setup2dTexture(12, 36, Texture.T_unsigned_byte, Texture.F_rgb)
+                #     tl_tex.setClearColor(Vec4(0.3, 0.3, 0.3, 1))
+                #     tl_tex.clear()
+                # else:
+                #     # Исправляем инверсию R и B, чтобы красный не стал синим
+                #     data = bytearray(tl_tex.getRamImage())
+                #     step = tl_tex.getNumComponents()
+                #     data[0::step], data[2::step] = data[2::step], data[0::step]
+                #     tl_tex.setRamImage(data)
+
+                # Клеим картинку знака строго на внешнюю грань бирюзовой тонкой коробки!
+                # Координаты опорного угла из YAML
+                w_x1 = float(tlx)
+                w_y1 = float(tly)
+
+                # Рассчитываем геометрию на основе глобальной константы из модуля
+                box_width = tl_w
+                half_box_w = box_width / 2.0
+
+                # Микроскопический отступ (1 миллиметр), чтобы наклейка не сливалась со стенкой
+                gap = 0.001
+
+                # cm_m = CardMaker('tl_sticker')
+                # cm_m.setFrame(-tl_w/2.0, tl_w/2.0, -tl_h/2.0, tl_h/2.0)
+                # sticker = self.render.attachNewNode(cm_m.generate())
+                # sticker.setTexture(tl_tex, 1)
+
+                z_pos = tl_z  # Центр по высоте
+
+                # Центр столба (опорный угол w_x1, w_y1 + половина ширины)
+                cx = w_x1 + half_box_w
+                cy = w_y1 + half_box_w
+
+                # МАТЕМАТИЧЕСКИ ИДЕАЛЬНОЕ СОВПАДЕНИЕ С ЗАПЕКАНИЕМ:
+                # Наклейка выносится ровно на внешнюю плоскость бирюзовой преграды (half_th + gap)
+                # sides = [
+                #     (cx + half_box_w + gap, cy, 90),    # Правая грань (+X)
+                #     (cx, cy + half_box_w + gap, 180),   # Передняя грань (+Y)
+                #     (cx - half_box_w - gap, cy, -90),   # Левая грань (-X)
+                #     (cx, cy - half_box_w - gap, 0),     # Задняя грань (-Y)
+                # ]
+                #
+                # # Создаём отдельную плашку на каждую из 4 сторон
+                # for px, py, heading in sides:
+                #     cm_m = CardMaker('tl_sticker')
+                #     cm_m.setFrame(-tl_w/2.0, tl_w/2.0, -tl_h/2.0, tl_h/2.0)
+                #     sticker = self.render.attachNewNode(cm_m.generate())
+                #     sticker.setTexture(tl_tex, 1)
+                #     sticker.setPos(px, py, z_pos)
+                #     sticker.setHpr(heading, 0, 0)
+                #     sticker.setLightOff(1)
+
+                # Группируем противоположные грани по осям X и Y
+                sides = [
+                    ("x", cx + half_box_w + gap, cy, 90),    # +X
+                    ("x", cx - half_box_w - gap, cy, -90),   # -X
+                    ("y", cx, cy + half_box_w + gap, 180),   # +Y
+                    ("y", cx, cy - half_box_w - gap, 0),     # -Y
+                ]
+
+                self.traffic_lights[idx] = {"x": [], "y": []}
+
+                for axis_key, px, py, heading in sides:
+                    cm_m = CardMaker(f'tl_sticker_{idx}_{axis_key}')
+                    cm_m.setFrame(-tl_w / 2.0, tl_w / 2.0, -tl_h / 2.0, tl_h / 2.0)
+                    sticker = self.render.attachNewNode(cm_m.generate())
+                    sticker.setTexture(self.tl_textures["off"], 1)
+                    sticker.setPos(px, py, z_pos)
+                    sticker.setHpr(heading, 0, 0)
+                    sticker.setLightOff(1)
+                    self.traffic_lights[idx][axis_key].append(sticker)
+
         except Exception as e:
             print(f"Ошибка 3D-рендеринга файлов дорожных знаков: {e}")
         self.taskMgr.add(self.panda_render_task, "PandaRenderTask")
@@ -392,7 +528,27 @@ class PandaRenderer(ShowBase):
     def panda_render_task(self, task):
         node = self.ros_node
 
-        # Если фоновый поток еще не просил кадр — просто ждем
+        # 1. ОБНОВЛЯЕМ СВЕТОФОРЫ (выполняем всегда, даже если кадр еще не запрошен)
+        counter_phase = {
+            "x_green":    ("green", "red"),
+            "x_yellow":   ("yellow", "red_yellow"),
+            "y_green":    ("red", "green"),
+            "y_yellow":   ("red_yellow", "yellow"),
+            "all_red":    ("red", "red"),
+            "all_yellow": ("yellow", "yellow"),
+            "off":        ("off", "off"),
+        }
+
+        while hasattr(node, 'tl_cmd_queue') and not node.tl_cmd_queue.empty():
+            tl_idx, mode = node.tl_cmd_queue.get_nowait()
+            if hasattr(self, 'traffic_lights') and tl_idx in self.traffic_lights and mode in counter_phase:
+                sx_state, sy_state = counter_phase[mode]
+                for sticker in self.traffic_lights[tl_idx]["x"]:
+                    sticker.setTexture(self.tl_textures[sx_state], 1)
+                for sticker in self.traffic_lights[tl_idx]["y"]:
+                    sticker.setTexture(self.tl_textures[sy_state], 1)
+
+        # 2. Если фоновый поток еще не просил кадр — просто ждем
         if not node.render_requested:
             return task.cont
 
@@ -435,6 +591,9 @@ class PandaRenderer(ShowBase):
 class MockMoebiusMaze(Node):
     def __init__(self):
         super().__init__('mock_moebius_maze')
+
+        self.tl_cmd_queue = queue.Queue()
+        self.create_subscription(String, '/traffic_light/cmd', self.tl_cmd_callback, 10)
         
         # --- ОБЪЯВЛЯЕМ И СЧИТЫВАЕМ ВНЕШНИЕ ПАРАМЕТРЫ ---
         self.declare_parameter('initial_pose', [1.5, 1.5, 0.0])
@@ -484,9 +643,13 @@ class MockMoebiusMaze(Node):
         self.declare_parameter('lines', ['[]'])
         self.declare_parameter('sign_width', 0.3)
         self.declare_parameter('sign_height', 0.3)
+        self.declare_parameter('tl_width', 0.12)
+        self.declare_parameter('tl_height', 0.36)
+        self.declare_parameter('tl_z', 0.75)
         self.declare_parameter('aruco_width', 0.4)
         self.declare_parameter('aruco_height', 0.4)
         self.declare_parameter('aruco_markers', [0.0, 0.0, 0.0, 42.0]) # Пока не внедряем в физику
+        self.declare_parameter('tl_poses', [0.0, 0.0]) # Позиции знаков (числа)
         self.declare_parameter('road_signs_poses', [0.0, 0.0, 3.0]) # Позиции знаков (числа)
         self.declare_parameter('road_signs_files', ["red.png"]) # Имена файлов (строки)
 
@@ -505,10 +668,27 @@ class MockMoebiusMaze(Node):
         sign_h = self.get_parameter('sign_height').get_parameter_value().double_value
         aruco_w = self.get_parameter('aruco_width').get_parameter_value().double_value
         aruco_h = self.get_parameter('aruco_height').get_parameter_value().double_value
+        tl_w = self.get_parameter('tl_width').get_parameter_value().double_value
+        tl_h = self.get_parameter('tl_height').get_parameter_value().double_value
+        tl_z = self.get_parameter('tl_z').get_parameter_value().double_value
+        tl_poses = self.get_parameter('tl_poses').get_parameter_value().double_array_value
         road_sgn_poses = self.get_parameter('road_signs_poses').get_parameter_value().double_array_value
         road_sgn_files = self.get_parameter('road_signs_files').get_parameter_value().string_array_value
 
         # 2. ОСТОРОЖНОЕ ЗАПЕКАНИЕ: дописываем кубы знаков / маркеров как полноценные жесткие кубы
+        for i in range(0, len(tl_poses), 2):
+            ax, ay = tl_poses[i:i+2]
+
+            w_x1 = float(ax)
+            w_y1 = float(ay)
+
+            box_width = tl_w
+            half_box_w = box_width / 2.0
+
+            cx = w_x1 + half_box_w
+            cy = w_y1 + half_box_w
+            walls.append([cx - half_box_w, cx + half_box_w, cy - half_box_w, cy + half_box_w])
+
         for i in range(0, len(road_sgn_poses), 3):
             ax, ay, side_idx = road_sgn_poses[i:i+3]
             side = int(side_idx) % 4
@@ -629,6 +809,13 @@ class MockMoebiusMaze(Node):
                         is_aruco_cell = True
                         break
 
+                for i in range(0, len(tl_poses), 2):
+                    ax = int(tl_poses[i])
+                    ay = int(self.maze_height-tl_poses[i+1])
+                    if x == ax and y == ay:
+                        is_aruco_cell = True
+                        break
+
                 # Проверяем, привязан ли к этой ячейке (x, y) знак из YAML
                 for i in range(0, len(road_sgn_poses), 3):
                     ax = int(road_sgn_poses[i]) #+half_th if road_sgn_poses[i+2]%2==0 else ((sign_w + 0.10) / 2.0))
@@ -659,10 +846,44 @@ class MockMoebiusMaze(Node):
         self.renderer = PandaRenderer(self,
             self.cam_width, self.cam_height, self.walls, 
             road_sgn_poses, road_sgn_files, self.maze_height, self.maze_width, all_lines, aruco_mk,
-            sign_w, sign_h, aruco_w, aruco_h
+            sign_w, sign_h, aruco_w, aruco_h, tl_w, tl_h, tl_z, tl_poses
         )
+
+                # Преобразуем финальный список walls в базовый массив NumPy
+        self.static_walls = np.array(walls, dtype=np.float32)
+        self.walls = self.static_walls.copy()
+
+        # Создаём 2D-сетку коллизий размером с лабиринт (maze_height x maze_width)
+        self.collision_grid = [[[] for _ in range(self.maze_width)] for _ in range(self.maze_height)]
+
+        # Радиус робота (запас безопасности от центра робота до стенки)
+        self.robot_margin = 0.15
+
+        for box in self.static_walls:
+            x1, x2, y1, y2 = box
+            min_x = max(0, int(x1 - self.robot_margin))
+            max_x = min(self.maze_width - 1, int(x2 + self.robot_margin))
+            min_y = max(0, int(y1 - self.robot_margin))
+            max_y = min(self.maze_height - 1, int(y2 + self.robot_margin))
+
+            for gx in range(min_x, max_x + 1):
+                for gy in range(min_y, max_y + 1):
+                    self.collision_grid[gy][gx].append(box)
+
         self.timer = self.create_simulator_timer(self.dt, self.update_loop)
         self.get_logger().info("Нода Moebius запущена (Разрешение камеры: 320x240, Векторный NumPy).")
+
+    def tl_cmd_callback(self, msg: String):
+        # Ожидаем формат "<индекс>:<фаза>", например "0:x_green" или "0,1,2,3:y_green"
+        parts = msg.data.strip().split(":")
+        if len(parts) == 2:
+            mode = parts[1].strip().lower()
+            for raw_id in parts[0].split(","):
+                try:
+                    tl_idx = int(raw_id.strip())
+                    self.tl_cmd_queue.put((tl_idx, mode))
+                except ValueError:
+                    self.get_logger().warn(f"Некорректный ID светофора в команде: {msg.data}")
 
     def create_simulator_timer(self, period_sec, callback):
         """
@@ -917,17 +1138,42 @@ class MockMoebiusMaze(Node):
         self.cam_pub.publish(msg)
 
 
+#     def is_clear(self, x, y):
+#         mx = int(x)
+#         # ИСПРАВЛЕНИЕ: переводим физический Y из ROS 2 назад в индекс строки (сверху-вниз)
+#         my = int(self.maze_height - 1 - int(y))
+#
+#         # Строгая защита от вылета за границы карты
+#         if mx < 0 or mx >= self.maze_width or my < 0 or my >= self.maze_height:
+#             return False
+#
+#         # Проверяем символ в очищенной матрице
+#         return self.maze[my][mx] not in ['#', 'S', 'L', 'R']
+
     def is_clear(self, x, y):
-        mx = int(x)
-        # ИСПРАВЛЕНИЕ: переводим физический Y из ROS 2 назад в индекс строки (сверху-вниз)
-        my = int(self.maze_height - 1 - int(y))
-        
-        # Строгая защита от вылета за границы карты
-        if mx < 0 or mx >= self.maze_width or my < 0 or my >= self.maze_height: 
+        gx = int(x)
+        gy = int(y)
+
+        # Защита от вылета за пределы карты
+        if gx < 0 or gx >= self.maze_width or gy < 0 or gy >= self.maze_height:
             return False
-            
-        # Проверяем символ в очищенной матрице
-        return self.maze[my][mx] not in ['#', 'S', 'L', 'R']
+
+        margin = self.robot_margin
+
+        # 1. Быстрая проверка по статическим препятствиям в текущей клетке (O(1))
+        for x1, x2, y1, y2 in self.collision_grid[gy][gx]:
+            if (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin):
+                return False
+
+        # 2. Проверка по активным динамическим препятствиям (на будущее, когда добавим)
+        if hasattr(self, 'dyn_obstacles'):
+            for obs in self.dyn_obstacles.values():
+                if obs["active"]:
+                    x1, x2, y1, y2 = obs["box"]
+                    if (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin):
+                        return False
+
+        return True
 
     def euler_to_quaternion(self, roll, pitch, yaw):
         qx = math.sin(roll/2) * math.cos(pitch/2) * math.cos(yaw/2) - math.cos(roll/2) * math.sin(pitch/2) * math.sin(yaw/2)
