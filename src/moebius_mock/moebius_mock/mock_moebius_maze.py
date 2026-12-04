@@ -9,6 +9,7 @@ loadPrcFileData("", "support-mouse 0")
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, TransformStamped
+from std_msgs.msg import Int32MultiArray
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan, Image
 from rosgraph_msgs.msg import Clock
@@ -213,44 +214,37 @@ class PandaRenderer(ShowBase):
             # Красим все физические преграды Лидара в фирменный бирюзовый цвет Gazebo Classic
             wall_cube.setColor(0.0, 0.6, 0.6, 1)
 
-        # --- 3. НАКЛЕИВАНИЕ ARUCO-МАРКЕРОВ НА ВНЕШНИЕ ГРАНИ ТОНКИХ КУБОВ (ЧЕРЕЗ МОДУЛЬНУЮ ТОЛЩИНУ) ---
+        # --- 3. НАКЛЕИВАНИЕ ARUCO-МАРКЕРОВ НА ВНЕШНИЕ ГРАНИ ТОНКИХ КУБОВ ---
+        self.aruco_stickers = {}   # Здесь будем хранить ссылки на 3D-объекты наклеек
+        self.aruco_tex_cache = {}  # Здесь будем хранить готовые текстуры
+
         try:
-            aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-            for i in range(0, len(aruco_markers), 4):
+            self.aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
+
+            # Добавили enumerate, чтобы у каждого маркера появился свой номер: 0, 1, 2...
+            for idx, i in enumerate(range(0, len(aruco_markers), 4)):
                 ax, ay, side_idx, aid = aruco_markers[i:i+4]
                 side = int(side_idx) % 4
-                
-                # Координаты опорного угла из YAML
+
                 w_x1 = float(ax)
                 w_y1 = float(ay)
 
-                # Рассчитываем геометрию на основе глобальной константы из модуля
                 box_width = aruco_w + 0.10
                 half_box_w = box_width / 2.0
                 half_th = BOX_THICKNESS / 2.0
-                
-                # Микроскопический отступ (1 миллиметр), чтобы наклейка не сливалась со стенкой
-                gap = 0.001 
+                gap = 0.001
 
-                # Генерируем ArUco маркер с исправлением инверсии цветов
-                m_img = cv2.aruco.generateImageMarker(aruco_dict, id=int(aid), sidePixels=256)
-                m_img = cv2.bitwise_not(m_img) 
-                m_rgb = cv2.cvtColor(m_img, cv2.COLOR_GRAY2RGB)
-                
-                pil_m = PILImage.fromarray(m_rgb)
-                m_tex = Texture()
-                m_tex.setup2dTexture(256, 256, Texture.T_unsigned_byte, Texture.F_rgb)
-                m_tex.setRamImage(pil_m.tobytes())
-                
-                cm_m = CardMaker('aruco_sticker')
+                # Получаем текстуру через наш новый вспомогательный метод
+                m_tex = self.get_or_create_aruco_texture(int(aid))
+
+                cm_m = CardMaker(f'aruco_sticker_{idx}')
                 cm_m.setFrame(-aruco_w/2.0, aruco_w/2.0, -aruco_h/2.0, aruco_h/2.0)
                 sticker = self.render.attachNewNode(cm_m.generate())
-                sticker.setTexture(m_tex, 1)
+                if m_tex is not None:
+                    sticker.setTexture(m_tex, 1)
 
-                z_pos = 0.5  # Центр по высоте
+                z_pos = 0.5
 
-                # МАТЕМАТИЧЕСКИ ИДЕАЛЬНОЕ СОВПАДЕНИЕ С ЗАПЕКАНИЕМ:
-                # Наклейка выносится ровно на внешнюю плоскость бирюзовой преграды (half_th + gap)
                 if side == 0:    # 0 -> Смотрит вправо
                     bx = w_x1 + half_th
                     by = w_y1 + half_box_w
@@ -271,8 +265,12 @@ class PandaRenderer(ShowBase):
                     by = w_y1 - half_th
                     sticker.setPos(bx, by - half_th - gap, z_pos)
                     sticker.setHpr(0, 0, 0)
+
                 sticker.setLightOff(1)
-                    
+
+                # ВАЖНО: сохраняем наклейку в словарь под её порядковым номером
+                self.aruco_stickers[idx] = sticker
+
         except Exception as e:
             print(f"Ошибка 3D-рендеринга наклеек ArUco: {e}")
 
@@ -528,6 +526,39 @@ class PandaRenderer(ShowBase):
 #
 #        return task.cont
 
+    def get_or_create_aruco_texture(self, aid: int):
+        if aid in self.aruco_tex_cache:
+            return self.aruco_tex_cache[aid]
+
+        if aid < 0:
+            m_rgb = np.full((306, 306, 3), 255, dtype=np.uint8)
+        else:
+            if aid >= 250:
+                print(f"Ошибка: ArUco ID {aid} должен быть от 0 до 249")
+                return None
+
+            # 1. Генерируем маркер
+            m_img = cv2.aruco.generateImageMarker(self.aruco_dict, id=int(aid), sidePixels=256, borderBits=1)
+
+            # 2. Возвращаем инверсию, чтобы внутри стала ЧЕРНАЯ рамка и черный фон
+            #m_img = cv2.bitwise_not(m_img)
+
+            # 3. Добавляем белую окантовку снаружи (если она станет черной, замените 255 на 0)
+            m_img = cv2.copyMakeBorder(m_img, 25, 25, 25, 25, cv2.BORDER_CONSTANT, value=255)
+
+            m_rgb = cv2.cvtColor(m_img, cv2.COLOR_GRAY2RGB)
+
+        pil_m = PILImage.fromarray(m_rgb)
+        m_tex = Texture()
+        m_tex.setup2dTexture(pil_m.width, pil_m.height, Texture.T_unsigned_byte, Texture.F_rgb)
+        m_tex.setRamImage(pil_m.tobytes())
+
+        m_tex.setMagfilter(Texture.FT_nearest)
+        m_tex.setMinfilter(Texture.FT_nearest)
+
+        self.aruco_tex_cache[aid] = m_tex
+        return m_tex
+
     def panda_render_task(self, task):
         node = self.ros_node
 
@@ -550,6 +581,14 @@ class PandaRenderer(ShowBase):
                     sticker.setTexture(self.tl_textures[sx_state], 1)
                 for sticker in self.traffic_lights[tl_idx]["y"]:
                     sticker.setTexture(self.tl_textures[sy_state], 1)
+
+        # 1.5 ОБНОВЛЯЕМ ARUCO-МАРКЕРЫ (НОВОЕ)
+        while hasattr(node, 'aruco_cmd_queue') and not node.aruco_cmd_queue.empty():
+            sticker_idx, new_aid = node.aruco_cmd_queue.get_nowait()
+            if hasattr(self, 'aruco_stickers') and sticker_idx in self.aruco_stickers:
+                new_tex = self.get_or_create_aruco_texture(new_aid)
+                if new_tex is not None:
+                    self.aruco_stickers[sticker_idx].setTexture(new_tex, 1)
 
         # 2. Если фоновый поток еще не просил кадр — просто ждем
         if not node.render_requested:
@@ -597,6 +636,15 @@ class MockMoebiusMaze(Node):
         #self.tl_states = {}
         self.tl_cmd_queue = queue.Queue()
         self.create_subscription(String, '/traffic_light/cmd', self.tl_cmd_callback, 10)
+
+                # --- БЛОК ДЛЯ ARUCO ---
+        self.aruco_cmd_queue = queue.Queue()
+        self.create_subscription(
+            Int32MultiArray,
+            '/terminal/set_aruco',
+            self.aruco_cmd_callback,
+            10
+        )
         
         # --- ОБЪЯВЛЯЕМ И СЧИТЫВАЕМ ВНЕШНИЕ ПАРАМЕТРЫ ---
         self.declare_parameter('initial_pose', [1.5, 1.5, 0.0])
@@ -901,6 +949,19 @@ class MockMoebiusMaze(Node):
                     self.get_logger().warn(f"Некорректный ID светофора в команде: {msg.data}")
             if updated:
                 self.publish_rviz_markers(self.get_clock().now().to_msg())
+
+    def aruco_cmd_callback(self, msg: Int32MultiArray):
+        if len(msg.data) >= 2:
+            sticker_idx = int(msg.data[0])
+            new_aid = int(msg.data[1])
+
+            # 1. Отправляем команду в очередь для Panda3D (как и раньше)
+            self.aruco_cmd_queue.put((sticker_idx, new_aid))
+
+            # 2. Обновляем ID в массиве для RViz
+            target_pos = sticker_idx * 4 + 3
+            if 0 <= target_pos < len(self.aruco_mk):
+                self.aruco_mk[target_pos] = new_aid
 
 
     def create_simulator_timer(self, period_sec, callback):
