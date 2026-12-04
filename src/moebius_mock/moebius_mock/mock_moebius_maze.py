@@ -18,6 +18,8 @@ import ast
 import tf2_ros
 import os
 import math
+from geometry_msgs.msg import Point
+from visualization_msgs.msg import Marker, MarkerArray
 import numpy as np
 import cv2
 import queue
@@ -148,11 +150,12 @@ class PandaRenderer(ShowBase):
 
         for line_points in all_lines:
             if len(line_points) >= 4  and len(line_points) % 2 == 0:
+                print(line_points)
                 pts = np.array(line_points).reshape(-1, 2)
                 px_pts = ((pts + 1.0) * scale_m_to_px).astype(np.int32)
                 cv2.polylines(floor_img, [px_pts], isClosed=False, color=(0, 0, 0), thickness=line_thickness)
 
-
+        #flipped_img = cv2.flip(floor_img, 0)
 #         pil_img = PILImage.fromarray(cv2.cvtColor(floor_img, cv2.COLOR_BGR2RGB))
 #         p3d_tex = Texture()
 #         p3d_tex.setup2dTexture(floor_px_w, floor_px_h, Texture.T_unsigned_byte, Texture.F_rgb)
@@ -165,7 +168,7 @@ class PandaRenderer(ShowBase):
         rgb_bytes = cv2.cvtColor(floor_img, cv2.COLOR_BGR2RGB).tobytes()
         
         # Безопасно загружаем байты с флагом компрессии CM_on, чтобы убрать BadAccess
-        p3d_tex.setRamImage(rgb_bytes, Texture.CM_on)
+        p3d_tex.setRamImage(rgb_bytes)#, Texture.CM_on)
         # ЖЕЛЕЗНОЕ ИСПРАВЛЕНИЕ ЧЕТКОСТИ:
         # Отключаем мипмаппинг (сглаживание), который превращал тонкие поперечные линии в "мыло" на CPU.
         # FT_nearest заставляет процессор рендерить пиксели текстуры без интерполяции и размытия.
@@ -591,7 +594,7 @@ class PandaRenderer(ShowBase):
 class MockMoebiusMaze(Node):
     def __init__(self):
         super().__init__('mock_moebius_maze')
-
+        #self.tl_states = {}
         self.tl_cmd_queue = queue.Queue()
         self.create_subscription(String, '/traffic_light/cmd', self.tl_cmd_callback, 10)
         
@@ -828,7 +831,7 @@ class MockMoebiusMaze(Node):
                 if self.maze[y][x] in ['#', 'S', 'L', 'R']:
                     map_data.append(100) # Глухая стена лабиринта -> ЧЕРНЫЙ цвет
                 elif is_aruco_cell:
-                    map_data.append(45)  # Зона тонкого ArUco-щита -> СЕРЫЙ цвет
+                    map_data.append(0)  # Зона тонкого ArUco-щита -> СЕРЫЙ цвет
                 else:
                     map_data.append(0)   # Свободная зона коридора -> БЕЛЫЙ цвет
                     
@@ -836,7 +839,16 @@ class MockMoebiusMaze(Node):
         
         # Таймер для периодической публикации карты (например, раз в секунду)
         self.map_timer = self.create_timer(1.0, self.publish_map)
-        
+        # Сохраняем данные разметки и объектов для визуализации в RViz2
+        self.all_lines = all_lines
+        self.aruco_mk = aruco_mk
+        self.tl_poses = tl_poses
+        self.road_sgn_poses = road_sgn_poses
+        self.tl_states = {}  # {tl_idx: 'x_green' / 'y_green' / 'red'}
+
+        # Публикатор векторной разметки, знаков, ArUco и светофоров для RViz2
+        self.rviz_markers_pub = self.create_publisher(MarkerArray, '/terminal/markers', 10)
+
         
         self.render_requested = False
         self.latest_time_msg = None
@@ -878,12 +890,18 @@ class MockMoebiusMaze(Node):
         parts = msg.data.strip().split(":")
         if len(parts) == 2:
             mode = parts[1].strip().lower()
+            updated = False
             for raw_id in parts[0].split(","):
                 try:
                     tl_idx = int(raw_id.strip())
                     self.tl_cmd_queue.put((tl_idx, mode))
+                    self.tl_states[tl_idx] = mode
+                    updated = True
                 except ValueError:
                     self.get_logger().warn(f"Некорректный ID светофора в команде: {msg.data}")
+            if updated:
+                self.publish_rviz_markers(self.get_clock().now().to_msg())
+
 
     def create_simulator_timer(self, period_sec, callback):
         """
@@ -1191,6 +1209,176 @@ class MockMoebiusMaze(Node):
         
         # Публикуем карту в топик /map
         self.map_pub.publish(self.map_msg)
+        now = self.get_clock().now().to_msg()
+        self.publish_rviz_markers(now)
+
+    def publish_rviz_markers(self, now):
+        marker_array = MarkerArray()
+        frame = self.map_msg.header.frame_id  # 'odom'
+        mid = 0
+        half_th = BOX_THICKNESS / 2.0  # 0.05 м (вынесено из цикла!)
+
+        # === 1. ЧЁРНЫЕ ЛИНИИ ДОРОЖНОЙ РАЗМЕТКИ И СТОП-ЛИНИИ ===
+        lines_marker = Marker()
+        lines_marker.header.frame_id = frame
+        lines_marker.header.stamp = now
+        lines_marker.ns = "floor_lines"
+        lines_marker.id = mid; mid += 1
+        lines_marker.type = Marker.LINE_LIST
+        lines_marker.action = Marker.ADD
+        lines_marker.pose.orientation.w = 1.0
+        lines_marker.scale.x = 0.06
+        lines_marker.color.r = 0.0
+        lines_marker.color.g = 0.0
+        lines_marker.color.b = 0.0
+        lines_marker.color.a = 1.0
+
+        for line_points in self.all_lines:
+            if len(line_points) >= 4 and len(line_points) % 2 == 0:
+                for j in range(0, len(line_points) - 2, 2):
+                    p1 = Point(x=float(line_points[j]), y=float(line_points[j + 1]), z=0.03)
+                    p2 = Point(x=float(line_points[j + 2]), y=float(line_points[j + 3]), z=0.03)
+                    lines_marker.points.append(p1)
+                    lines_marker.points.append(p2)
+
+        if len(lines_marker.points) > 0:
+            marker_array.markers.append(lines_marker)
+
+        # === 2. ARUCO-МАРКЕРЫ (Синие щиты + текстовый номер ID) ===
+        aruco_w = self.get_parameter('aruco_width').get_parameter_value().double_value
+        half_aruco_w = (aruco_w + 0.10) / 2.0
+
+        for i in range(0, len(self.aruco_mk), 4):
+            ax, ay, side_idx, aid = self.aruco_mk[i:i+4]
+            side = int(side_idx) % 4
+            w_x1, w_y1 = float(ax), float(ay)
+
+            if side == 0:   cx, cy = w_x1 + half_th, w_y1 + half_aruco_w
+            elif side == 1: cx, cy = w_x1 + half_aruco_w, w_y1 + half_th
+            elif side == 2: cx, cy = w_x1 - half_th, w_y1 + half_aruco_w
+            else:           cx, cy = w_x1 + half_aruco_w, w_y1 - half_th
+
+            m = Marker()
+            m.header.frame_id = frame
+            m.header.stamp = now
+            m.ns = "aruco_shields"
+            m.id = mid; mid += 1
+            m.type = Marker.CUBE
+            m.action = Marker.ADD
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = cx, cy, 0.4
+            m.pose.orientation.w = 1.0
+            m.scale.x = 0.08 if side in (0, 2) else 0.45
+            m.scale.y = 0.45 if side in (0, 2) else 0.08
+            m.scale.z = 0.45
+            m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.45, 1.0, 1.0
+            marker_array.markers.append(m)
+
+            txt = Marker()
+            txt.header.frame_id = frame
+            txt.header.stamp = now
+            txt.ns = "aruco_ids"
+            txt.id = mid; mid += 1
+            txt.type = Marker.TEXT_VIEW_FACING
+            txt.action = Marker.ADD
+            txt.pose.position.x, txt.pose.position.y, txt.pose.position.z = cx, cy, 1.05
+            txt.pose.orientation.w = 1.0
+            txt.scale.x = 0.45
+            txt.scale.y = 0.45
+            txt.scale.z = 0.45
+            txt.color.r, txt.color.g, txt.color.b, txt.color.a = 0.0, 0.2, 0.85, 1.0
+            txt.text = f"ID {int(aid)}"
+            marker_array.markers.append(txt)
+
+        # === 3. ДОРОЖНЫЕ ЗНАКИ (Оранжевые стрелки) ===
+        sign_w = self.get_parameter('sign_width').get_parameter_value().double_value
+        half_sign_w = (sign_w + 0.10) / 2.0
+        yaw_map = {0: 0.0, 1: math.pi / 2.0, 2: math.pi, 3: -math.pi / 2.0}
+
+        for i in range(0, len(self.road_sgn_poses), 3):
+            sx, sy, side_idx = self.road_sgn_poses[i:i+3]
+            side = int(side_idx) % 4
+            w_x1, w_y1 = float(sx), float(sy)
+
+            if side == 0:   cx, cy = w_x1 + half_th, w_y1 + half_sign_w
+            elif side == 1: cx, cy = w_x1 + half_sign_w, w_y1 + half_th
+            elif side == 2: cx, cy = w_x1 - half_th, w_y1 + half_sign_w
+            else:           cx, cy = w_x1 + half_sign_w, w_y1 - half_th
+
+            yaw = yaw_map[side]
+            arr = Marker()
+            arr.header.frame_id = frame
+            arr.header.stamp = now
+            arr.ns = "road_signs"
+            arr.id = mid; mid += 1
+            arr.type = Marker.ARROW
+            arr.action = Marker.ADD
+            arr.pose.position.x, arr.pose.position.y, arr.pose.position.z = cx, cy, 0.5
+            arr.pose.orientation.z = math.sin(yaw / 2.0)
+            arr.pose.orientation.w = math.cos(yaw / 2.0)
+            arr.scale.x, arr.scale.y, arr.scale.z = 0.65, 0.18, 0.18
+            arr.color.r, arr.color.g, arr.color.b, arr.color.a = 1.0, 0.55, 0.0, 1.0
+            marker_array.markers.append(arr)
+
+        # === 4. ЧЕТЫРЁХСТОРОННИЕ СВЕТОФОРЫ (центр 1-в-1 с лидаром + все 7 фаз counter_phase) ===
+        tl_w = self.get_parameter('tl_width').get_parameter_value().double_value
+        half_tl_w = tl_w / 2.0
+
+        counter_phase = {
+            "x_green":    ("green", "red"),
+            "x_yellow":   ("yellow", "red_yellow"),
+            "y_green":    ("red", "green"),
+            "y_yellow":   ("red_yellow", "yellow"),
+            "all_red":    ("red", "red"),
+            "all_yellow": ("yellow", "yellow"),
+            "off":        ("off", "off"),
+        }
+
+        phase_colors = {
+            "green":      (0.0, 0.95, 0.1, 1.0),
+            "yellow":     (1.0, 0.85, 0.0, 1.0),
+            "red_yellow": (1.0, 0.45, 0.0, 1.0),
+            "red":        (0.95, 0.1, 0.1, 1.0),
+            "off":        (0.25, 0.25, 0.25, 0.6),
+        }
+
+        for idx, i in enumerate(range(0, len(self.tl_poses), 2)):
+            tx = float(self.tl_poses[i]) + half_tl_w
+            ty = float(self.tl_poses[i + 1]) + half_tl_w
+            phase = self.tl_states.get(idx, "off")  # При загрузке сцены все выключены ("off")
+            x_state, y_state = counter_phase.get(phase, ("off", "off"))
+
+            # Перекладина вдоль оси X
+            mx = Marker()
+            mx.header.frame_id = frame
+            mx.header.stamp = now
+            mx.ns = "traffic_lights"
+            mx.id = mid; mid += 1
+            mx.type = Marker.CUBE
+            mx.action = Marker.ADD
+            mx.pose.position.x, mx.pose.position.y, mx.pose.position.z = tx, ty, 0.15
+            mx.pose.orientation.w = 1.0
+            mx.scale.x, mx.scale.y, mx.scale.z = 0.55, 0.14, 0.25
+            mx.color.r, mx.color.g, mx.color.b, mx.color.a = phase_colors[x_state]
+            marker_array.markers.append(mx)
+
+            # Перекладина вдоль оси Y
+            my = Marker()
+            my.header.frame_id = frame
+            my.header.stamp = now
+            my.ns = "traffic_lights"
+            my.id = mid; mid += 1
+            my.type = Marker.CUBE
+            my.action = Marker.ADD
+            my.pose.position.x, my.pose.position.y, my.pose.position.z = tx, ty, 0.15
+            my.pose.orientation.w = 1.0
+            my.scale.x, my.scale.y, my.scale.z = 0.14, 0.55, 0.25
+            my.color.r, my.color.g, my.color.b, my.color.a = phase_colors[y_state]
+            marker_array.markers.append(my)
+
+
+
+        if len(marker_array.markers) > 0:
+            self.rviz_markers_pub.publish(marker_array)
 
 
 def main(args=None):
