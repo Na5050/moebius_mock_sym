@@ -274,103 +274,97 @@ class PandaRenderer(ShowBase):
         except Exception as e:
             print(f"Ошибка 3D-рендеринга наклеек ArUco: {e}")
 
-        # --- 4. НАКЛЕИВАНИЕ ДОРОЖНЫХ ЗНАКОВ НАПРЯМУЮ ИЗ ФАЙЛОВ КАРТИНОК ИЗ YAML ---
+        # --- 4. ДИНАМИЧЕСКИЕ ДОРОЖНЫЕ ЗНАКИ (ЩИТ + НАКЛЕЙКА) ---
+        self.sign_nodes = {}      # {idx: {"root": NodePath, "sticker": NodePath}}
+        self.sign_textures = []   # Предзагруженные текстуры из road_sgn_files
+
         try:
-            # Считаем, сколько знаков у нас задано в массиве позиций
             from ament_index_python.packages import get_package_share_directory
             pkg_dir = get_package_share_directory('moebius_mock')
 
-            num_signs = len(road_sgn_poses) // 3
-            
-            for idx in range(num_signs):
-                # Извлекаем тройку чисел для текущего знака
-                sx = road_sgn_poses[idx * 3]
-                sy = road_sgn_poses[idx * 3 + 1]
-                side_idx = road_sgn_poses[idx * 3 + 2]
-                
-                # Достаем имя файла картинки из строкового массива по этому же индексу знака!
-                # Если в YAML файлов меньше, чем знаков, защищаем код от падения по IndexError
-                if idx < len(road_sgn_files):
-                    img_filename = road_sgn_files[idx]
-                else:
-                    img_filename = "default_fallback.png"
-
-                # Загружаем битовый файл текстуры знака напрямую по переданному имени файла
+            # 1. Предзагружаем все текстуры из списка road_sgn_files
+            for img_filename in road_sgn_files:
                 sign_tex = Texture()
                 texture_path = os.path.join(pkg_dir, 'textures', img_filename)
-                success = sign_tex.read(texture_path)
-                #print(f"Предупреждение: Файл текстуры {texture_path} !")
-
-                if success:
-                    # Меняем местами каналы R (0) и B (2) в сыром буфере памяти
+                if sign_tex.read(texture_path):
+                    # Меняем местами каналы R (0) и B (2), как в вашем исходном коде
                     data = bytearray(sign_tex.getRamImage())
                     step = sign_tex.getNumComponents()
                     data[0::step], data[2::step] = data[2::step], data[0::step]
                     sign_tex.setRamImage(data)
-                # Если файл картинки не найден в папке textures/, создаем резервную серую заглушку
-                if not success:
+                else:
                     print(f"Предупреждение: Файл текстуры textures/{img_filename} не найден!")
                     sign_tex.setup2dTexture(16, 16, Texture.T_unsigned_byte, Texture.F_rgb)
-                    sign_tex.setClearColor(Vec4(0.3, 0.3, 0.3, 1)) # Серый цвет
+                    sign_tex.setClearColor(Vec4(0.3, 0.3, 0.3, 1))
                     sign_tex.clear()
+                self.sign_textures.append(sign_tex)
 
-                # Клеим картинку знака строго на внешнюю грань бирюзовой тонкой коробки!
-                # Координаты опорного угла из YAML
-                w_x1 = float(sx)
-                w_y1 = float(sy)
+            # 2. Создаём щиты и наклейки с шагом 5: [x, y, side, tex_id, visible]
+            box_width = sign_w + 0.10
+            half_box_w = box_width / 2.0
+            half_th = BOX_THICKNESS / 2.0
+            gap = 0.001
+            z_pos = 0.5
 
-                # Рассчитываем геометрию на основе глобальной константы из модуля
-                box_width = sign_w + 0.10
-                half_box_w = box_width / 2.0
-                half_th = BOX_THICKNESS / 2.0
+            for idx, i in enumerate(range(0, len(road_sgn_poses), 5)):
+                sx, sy, side_idx, tex_id, visible = road_sgn_poses[i:i+5]
+                side = int(side_idx) % 4
+                tex_id = int(tex_id)
+                w_x1, w_y1 = float(sx), float(sy)
 
-                # Микроскопический отступ (1 миллиметр), чтобы наклейка не сливалась со стенкой
-                gap = 0.001
+                # Общий родительский узел для щита и наклейки
+                sign_root = self.render.attachNewNode(f'sign_root_{idx}')
 
-                # Генерируем ArUco маркер с исправлением инверсии цветов
-                #m_img = cv2.aruco.generateImageMarker(aruco_dict, id=int(aid), sidePixels=256)
-                #m_img = cv2.bitwise_not(m_img)
-                #m_rgb = cv2.cvtColor(m_img, cv2.COLOR_GRAY2RGB)
+                # Создаём бирюзовую коробку-подложку (точно по размерам запекания)
+                box_node = self.loader.loadModel("models/box")
+                box_node.setTextureOff(1)
+                box_node.setLightOff(1)
+                box_node.setColor(0.0, 0.75, 0.85, 1.0, 1)  # Бирюзовый цвет стенки
+                box_node.reparentTo(sign_root)
 
-                #pil_m = PILImage.fromarray(m_rgb)
-                #m_tex = Texture()
-                #m_tex.setup2dTexture(256, 256, Texture.T_unsigned_byte, Texture.F_rgb)
-                #m_tex.setRamImage(pil_m.tobytes())
-
-                cm_m = CardMaker('sign_sticker')
+                # Создаём плоскость наклейки
+                cm_m = CardMaker(f'sign_sticker_{idx}')
                 cm_m.setFrame(-sign_w/2.0, sign_w/2.0, -sign_h/2.0, sign_h/2.0)
-                sticker = self.render.attachNewNode(cm_m.generate())
-                sticker.setTexture(sign_tex, 1)
+                sticker = sign_root.attachNewNode(cm_m.generate())
+                sticker.setLightOff(1)
 
-                z_pos = 0.5  # Центр по высоте
+                if 0 <= tex_id < len(self.sign_textures):
+                    sticker.setTexture(self.sign_textures[tex_id], 1)
 
-                # МАТЕМАТИЧЕСКИ ИДЕАЛЬНОЕ СОВПАДЕНИЕ С ЗАПЕКАНИЕМ:
-                # Наклейка выносится ровно на внешнюю плоскость бирюзовой преграды (half_th + gap)
-                if side_idx == 0:    # 0 -> Смотрит вправо
-                    bx = w_x1 + half_th
-                    by = w_y1 + half_box_w
+                # Позиционируем коробку и наклейку в зависимости от стороны
+                if side == 0:    # Смотрит вправо
+                    bx, by = w_x1 + half_th, w_y1 + half_box_w
+                    box_node.setScale(BOX_THICKNESS, box_width, 1.0)
+                    box_node.setPos(bx - half_th, by - half_box_w, 0.0)
                     sticker.setPos(bx + half_th + gap, by, z_pos)
                     sticker.setHpr(90, 0, 0)
-                elif side_idx == 1:  # 1 -> Смотрит вперед
-                    bx = w_x1 + half_box_w
-                    by = w_y1 + half_th
+                elif side == 1:  # Смотрит вперед
+                    bx, by = w_x1 + half_box_w, w_y1 + half_th
+                    box_node.setScale(box_width, BOX_THICKNESS, 1.0)
+                    box_node.setPos(bx - half_box_w, by - half_th, 0.0)
                     sticker.setPos(bx, by + half_th + gap, z_pos)
                     sticker.setHpr(180, 0, 0)
-                elif side_idx == 2:  # 2 -> Смотрит влево
-                    bx = w_x1 - half_th
-                    by = w_y1 + half_box_w
+                elif side == 2:  # Смотрит влево
+                    bx, by = w_x1 - half_th, w_y1 + half_box_w
+                    box_node.setScale(BOX_THICKNESS, box_width, 1.0)
+                    box_node.setPos(bx - half_th, by - half_box_w, 0.0)
                     sticker.setPos(bx - half_th - gap, by, z_pos)
                     sticker.setHpr(-90, 0, 0)
-                elif side_idx == 3:  # 3 -> Смотрит назад
-                    bx = w_x1 + half_box_w
-                    by = w_y1 - half_th
+                elif side == 3:  # Смотрит назад
+                    bx, by = w_x1 + half_box_w, w_y1 - half_th
+                    box_node.setScale(box_width, BOX_THICKNESS, 1.0)
+                    box_node.setPos(bx - half_box_w, by - half_th, 0.0)
                     sticker.setPos(bx, by - half_th - gap, z_pos)
                     sticker.setHpr(0, 0, 0)
-                sticker.setLightOff(1)
-                
+
+                # Скрываем весь знак вместе с подложкой, если visible == 0
+                if int(visible) == 0:
+                    sign_root.hide()
+
+                self.sign_nodes[idx] = {"root": sign_root, "sticker": sticker}
+
         except Exception as e:
             print(f"Ошибка 3D-рендеринга файлов дорожных знаков: {e}")
-        self.taskMgr.add(self.panda_render_task, "PandaRenderTask")
 
         # --- 4.5. НАКЛЕИВАНИЕ сигналов светофора ---
         try:
@@ -402,87 +396,40 @@ class PandaRenderer(ShowBase):
                     tex.setRamImage(data)
                 self.tl_textures[state_name] = tex
 
-            self.traffic_lights = {}  # {idx: {"x": [sticker_1, sticker_2], "y": [sticker_3, sticker_4]}}
+            self.traffic_lights = {}  # {idx: {"x": [sticker_x], "y": [sticker_y]}}
 
-            num_tl = len(tl_poses) // 2
+            num_tl = len(tl_poses) // 4
 
             for idx in range(num_tl):
-                # Извлекаем двойку чисел для текущего знака
-                tlx = tl_poses[idx * 2]
-                tly = tl_poses[idx * 2 + 1]
-                #
-                # img_filename = "tl_off.png"
-                #
-                # # Загружаем битовый файл текстуры знака напрямую по переданному имени файла
-                # tl_tex = Texture()
-                # texture_path = os.path.join(pkg_dir, 'textures', img_filename)
-                # success = tl_tex.read(texture_path)
-                #
-                # # Если файл картинки не найден в папке textures/, создаем резервную серую заглушку
-                # if not success:
-                #     print(f"Предупреждение: Файл текстуры textures/{img_filename} не найден!")
-                #     tl_tex.setup2dTexture(12, 36, Texture.T_unsigned_byte, Texture.F_rgb)
-                #     tl_tex.setClearColor(Vec4(0.3, 0.3, 0.3, 1))
-                #     tl_tex.clear()
-                # else:
-                #     # Исправляем инверсию R и B, чтобы красный не стал синим
-                #     data = bytearray(tl_tex.getRamImage())
-                #     step = tl_tex.getNumComponents()
-                #     data[0::step], data[2::step] = data[2::step], data[0::step]
-                #     tl_tex.setRamImage(data)
+                # Извлекаем четвёрку чисел: координаты и активные направления
+                tlx = float(tl_poses[idx * 4])
+                tly = float(tl_poses[idx * 4 + 1])
+                dir_x = int(tl_poses[idx * 4 + 2])
+                dir_y = int(tl_poses[idx * 4 + 3])
 
-                # Клеим картинку знака строго на внешнюю грань бирюзовой тонкой коробки!
-                # Координаты опорного угла из YAML
-                w_x1 = float(tlx)
-                w_y1 = float(tly)
-
-                # Рассчитываем геометрию на основе глобальной константы из модуля
                 box_width = tl_w
                 half_box_w = box_width / 2.0
-
-                # Микроскопический отступ (1 миллиметр), чтобы наклейка не сливалась со стенкой
                 gap = 0.001
+                z_pos = tl_z
 
-                # cm_m = CardMaker('tl_sticker')
-                # cm_m.setFrame(-tl_w/2.0, tl_w/2.0, -tl_h/2.0, tl_h/2.0)
-                # sticker = self.render.attachNewNode(cm_m.generate())
-                # sticker.setTexture(tl_tex, 1)
+                cx = tlx + half_box_w
+                cy = tly + half_box_w
 
-                z_pos = tl_z  # Центр по высоте
+                # Формируем только нужные грани в зависимости от dir_x и dir_y
+                sides = []
+                print(dir_x)
+                if dir_x > 0:    # +X (Правая грань)
+                    sides.append(("x", cx + half_box_w + gap, cy, 90))
+                elif dir_x < 0:  # -X (Левая грань)
+                    sides.append(("x", cx - half_box_w - gap, cy, -90))
 
-                # Центр столба (опорный угол w_x1, w_y1 + половина ширины)
-                cx = w_x1 + half_box_w
-                cy = w_y1 + half_box_w
-
-                # МАТЕМАТИЧЕСКИ ИДЕАЛЬНОЕ СОВПАДЕНИЕ С ЗАПЕКАНИЕМ:
-                # Наклейка выносится ровно на внешнюю плоскость бирюзовой преграды (half_th + gap)
-                # sides = [
-                #     (cx + half_box_w + gap, cy, 90),    # Правая грань (+X)
-                #     (cx, cy + half_box_w + gap, 180),   # Передняя грань (+Y)
-                #     (cx - half_box_w - gap, cy, -90),   # Левая грань (-X)
-                #     (cx, cy - half_box_w - gap, 0),     # Задняя грань (-Y)
-                # ]
-                #
-                # # Создаём отдельную плашку на каждую из 4 сторон
-                # for px, py, heading in sides:
-                #     cm_m = CardMaker('tl_sticker')
-                #     cm_m.setFrame(-tl_w/2.0, tl_w/2.0, -tl_h/2.0, tl_h/2.0)
-                #     sticker = self.render.attachNewNode(cm_m.generate())
-                #     sticker.setTexture(tl_tex, 1)
-                #     sticker.setPos(px, py, z_pos)
-                #     sticker.setHpr(heading, 0, 0)
-                #     sticker.setLightOff(1)
-
-                # Группируем противоположные грани по осям X и Y
-                sides = [
-                    ("x", cx + half_box_w + gap, cy, 90),    # +X
-                    ("x", cx - half_box_w - gap, cy, -90),   # -X
-                    ("y", cx, cy + half_box_w + gap, 180),   # +Y
-                    ("y", cx, cy - half_box_w - gap, 0),     # -Y
-                ]
+                if dir_y > 0:    # +Y (Передняя грань)
+                    sides.append(("y", cx, cy + half_box_w + gap, 180))
+                elif dir_y < 0:  # -Y (Задняя грань)
+                    sides.append(("y", cx, cy - half_box_w - gap, 0))
 
                 self.traffic_lights[idx] = {"x": [], "y": []}
-
+                print(f"TL #{idx}: tl=({tlx}, {tly}), dir=({dir_x}, {dir_y}), sides={sides}")
                 for axis_key, px, py, heading in sides:
                     cm_m = CardMaker(f'tl_sticker_{idx}_{axis_key}')
                     cm_m.setFrame(-tl_w / 2.0, tl_w / 2.0, -tl_h / 2.0, tl_h / 2.0)
@@ -495,6 +442,23 @@ class PandaRenderer(ShowBase):
 
         except Exception as e:
             print(f"Ошибка 3D-рендеринга файлов дорожных знаков: {e}")
+
+                # === 3D-ПРЕПЯТСТВИЯ В PANDA3D (40x40 см) ===
+        self.obstacle_nodes = {}
+        if hasattr(self.ros_node, 'dyn_obstacles'):
+            for idx, obs in self.ros_node.dyn_obstacles.items():
+                obs_node = self.loader.loadModel("models/box")
+                obs_node.setScale(0.40, 0.40, 0.45)
+                # Смещаем на -0.20 по X и Y, чтобы центр коробки совпадал с (x, y)
+                obs_node.setPos(obs["x"] - 0.20, obs["y"] - 0.20, 0.0)
+                obs_node.setColor(1.0, 0.35, 0.0, 1.0)
+                obs_node.reparentTo(self.render)
+
+                if not obs["active"]:
+                    obs_node.hide()
+
+                self.obstacle_nodes[idx] = obs_node
+
         self.taskMgr.add(self.panda_render_task, "PandaRenderTask")
 
 #    def panda_render_task(self, task):
@@ -572,6 +536,27 @@ class PandaRenderer(ShowBase):
             "all_yellow": ("yellow", "yellow"),
             "off":        ("off", "off"),
         }
+
+        # ОБНОВЛЯЕМ ДОРОЖНЫЕ ЗНАКИ (КАРТИНКУ И ВИДИМОСТЬ)
+        while hasattr(node, 'sign_cmd_queue') and not node.sign_cmd_queue.empty():
+            sign_idx, new_tex_id, is_visible = node.sign_cmd_queue.get_nowait()
+            if hasattr(self, 'sign_nodes') and sign_idx in self.sign_nodes:
+                node_info = self.sign_nodes[sign_idx]
+                if 0 <= new_tex_id < len(self.sign_textures):
+                    node_info["sticker"].setTexture(self.sign_textures[new_tex_id], 1)
+                if is_visible == 1:
+                    node_info["root"].show()
+                else:
+                    node_info["root"].hide()
+
+                # ОБНОВЛЯЕМ ВИДИМОСТЬ ДИНАМИЧЕСКИХ ПРЕПЯТСТВИЙ
+        while hasattr(node, 'obs_cmd_queue') and not node.obs_cmd_queue.empty():
+            obs_idx, state = node.obs_cmd_queue.get_nowait()
+            if hasattr(self, 'obstacle_nodes') and obs_idx in self.obstacle_nodes:
+                if state == 1:
+                    self.obstacle_nodes[obs_idx].show()
+                else:
+                    self.obstacle_nodes[obs_idx].hide()
 
         while hasattr(node, 'tl_cmd_queue') and not node.tl_cmd_queue.empty():
             tl_idx, mode = node.tl_cmd_queue.get_nowait()
@@ -700,8 +685,8 @@ class MockMoebiusMaze(Node):
         self.declare_parameter('aruco_width', 0.4)
         self.declare_parameter('aruco_height', 0.4)
         self.declare_parameter('aruco_markers', [0.0, 0.0, 0.0, 42.0]) # Пока не внедряем в физику
-        self.declare_parameter('tl_poses', [0.0, 0.0]) # Позиции знаков (числа)
-        self.declare_parameter('road_signs_poses', [0.0, 0.0, 3.0]) # Позиции знаков (числа)
+        self.declare_parameter('tl_poses', [0.0, 0.0, 1.0, 1.0]) # Позиции знаков (числа)
+        self.declare_parameter('road_signs_poses', [0.0, 0.0, 3.0, 0.0, 0.0]) # Позиции знаков (числа)
         self.declare_parameter('road_signs_files', ["red.png"]) # Имена файлов (строки)
 
         #self.bridge = CvBridge()
@@ -727,7 +712,7 @@ class MockMoebiusMaze(Node):
         road_sgn_files = self.get_parameter('road_signs_files').get_parameter_value().string_array_value
 
         # 2. ОСТОРОЖНОЕ ЗАПЕКАНИЕ: дописываем кубы знаков / маркеров как полноценные жесткие кубы
-        for i in range(0, len(tl_poses), 2):
+        for i in range(0, len(tl_poses), 4):
             ax, ay = tl_poses[i:i+2]
 
             w_x1 = float(ax)
@@ -740,38 +725,38 @@ class MockMoebiusMaze(Node):
             cy = w_y1 + half_box_w
             walls.append([cx - half_box_w, cx + half_box_w, cy - half_box_w, cy + half_box_w])
 
-        for i in range(0, len(road_sgn_poses), 3):
-            ax, ay, side_idx = road_sgn_poses[i:i+3]
-            side = int(side_idx) % 4
-
-            # Координаты левого нижнего угла куба лабиринта, к которому привязан маркер
-            w_x1 = float(ax)
-            w_y1 = float(ay)
-            w_x2 = w_x1
-            w_y2 = w_y1
-
-            # Ширина коробки-подложки: размер маркера + 5 см с каждой стороны (+10 см всего)
-            box_width = sign_w + 0.10
-            half_box_w = box_width / 2.0
-            half_th = BOX_THICKNESS / 2.0
-
-            # Математический расчет ортогональных границ [x1, x2, y1, y2] для Лидара и физики
-            if side == 0:    # 0 -> Смотрит вправо (Прижата к правой грани куба w_x2)
-                cx = w_x2 + half_th
-                cy = w_y1 + half_box_w
-                walls.append([cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w])
-            elif side == 1:  # 1 -> Смотрит вперед (Прижата к дальней грани куба w_y2)
-                cx = w_x1 + half_box_w
-                cy = w_y2 + half_th
-                walls.append([cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th])
-            elif side == 2:  # 2 -> Смотрит влево (Прижата к левой грани куба w_x1)
-                cx = w_x1 - half_th
-                cy = w_y1 + half_box_w
-                walls.append([cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w])
-            elif side == 3:  # 3 -> Смотрит назад (Прижата к ближней грани куба w_y1)
-                cx = w_x1 + half_box_w
-                cy = w_y1 - half_th
-                walls.append([cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th])
+        # for i in range(0, len(road_sgn_poses), 5):
+        #     ax, ay, side_idx = road_sgn_poses[i:i+3]
+        #     side = int(side_idx) % 4
+        #
+        #     # Координаты левого нижнего угла куба лабиринта, к которому привязан маркер
+        #     w_x1 = float(ax)
+        #     w_y1 = float(ay)
+        #     w_x2 = w_x1
+        #     w_y2 = w_y1
+        #
+        #     # Ширина коробки-подложки: размер маркера + 5 см с каждой стороны (+10 см всего)
+        #     box_width = sign_w + 0.10
+        #     half_box_w = box_width / 2.0
+        #     half_th = BOX_THICKNESS / 2.0
+        #
+        #     # Математический расчет ортогональных границ [x1, x2, y1, y2] для Лидара и физики
+        #     if side == 0:    # 0 -> Смотрит вправо (Прижата к правой грани куба w_x2)
+        #         cx = w_x2 + half_th
+        #         cy = w_y1 + half_box_w
+        #         walls.append([cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w])
+        #     elif side == 1:  # 1 -> Смотрит вперед (Прижата к дальней грани куба w_y2)
+        #         cx = w_x1 + half_box_w
+        #         cy = w_y2 + half_th
+        #         walls.append([cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th])
+        #     elif side == 2:  # 2 -> Смотрит влево (Прижата к левой грани куба w_x1)
+        #         cx = w_x1 - half_th
+        #         cy = w_y1 + half_box_w
+        #         walls.append([cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w])
+        #     elif side == 3:  # 3 -> Смотрит назад (Прижата к ближней грани куба w_y1)
+        #         cx = w_x1 + half_box_w
+        #         cy = w_y1 - half_th
+        #         walls.append([cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th])
         for i in range(0, len(aruco_mk), 4):
             ax, ay, side_idx, aid = aruco_mk[i:i+4]
             side = int(side_idx) % 4
@@ -902,12 +887,7 @@ class MockMoebiusMaze(Node):
         self.latest_time_msg = None
         self.pnm_img = PNMImage(self.cam_width, self.cam_height)
 
-        # Передаем оригинальный self.walls.
-        self.renderer = PandaRenderer(self,
-            self.cam_width, self.cam_height, self.walls, 
-            road_sgn_poses, road_sgn_files, self.maze_height, self.maze_width, all_lines, aruco_mk,
-            sign_w, sign_h, aruco_w, aruco_h, tl_w, tl_h, tl_z, tl_poses
-        )
+
 
                 # Преобразуем финальный список walls в базовый массив NumPy
         self.static_walls = np.array(walls, dtype=np.float32)
@@ -915,6 +895,95 @@ class MockMoebiusMaze(Node):
 
         # Создаём 2D-сетку коллизий размером с лабиринт (maze_height x maze_width)
         self.collision_grid = [[[] for _ in range(self.maze_width)] for _ in range(self.maze_height)]
+
+        # === ДИНАМИЧЕСКИЕ ПРЕПЯТСТВИЯ (40x40 см) ===
+        self.declare_parameter('dyn_obstacles', rclpy.Parameter.Type.DOUBLE_ARRAY)
+        try:
+            dyn_raw = self.get_parameter('dyn_obstacles').get_parameter_value().double_array_value
+        except Exception:
+            dyn_raw = []
+
+        self.dyn_obstacles = {}
+        half_size = 0.20  # Половина размера коробки 0.40 x 0.40 м
+
+        for idx, i in enumerate(range(0, len(dyn_raw), 3)):
+            ox, oy, active = dyn_raw[i:i+3]
+            ox, oy = float(ox), float(oy)
+
+            # Границы (x1, x2, y1, y2) для is_clear() и векторного лидара
+            box = (ox - half_size, ox + half_size, oy - half_size, oy + half_size)
+
+            self.dyn_obstacles[idx] = {
+                "x": ox,
+                "y": oy,
+                "active": bool(int(active)),
+                "box": box
+            }
+
+        # === ДИНАМИЧЕСКИЕ ДОРОЖНЫЕ ЗНАКИ ===
+        self.dyn_signs = {}
+        self.road_sgn_files = road_sgn_files
+        box_width = sign_w + 0.10
+        half_box_w = box_width / 2.0
+        half_th = BOX_THICKNESS / 2.0
+
+        for idx, i in enumerate(range(0, len(road_sgn_poses), 5)):
+            ax, ay, side_idx, tex_id, visible = road_sgn_poses[i:i+5]
+            side = int(side_idx) % 4
+            w_x1, w_y1 = float(ax), float(ay)
+
+            # Точный расчёт границ [x1, x2, y1, y2] для лидара и коллизий
+            if side == 0:    # Смотрит вправо
+                cx, cy = w_x1 + half_th, w_y1 + half_box_w
+                box = (cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w)
+            elif side == 1:  # Смотрит вперед
+                cx, cy = w_x1 + half_box_w, w_y1 + half_th
+                box = (cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th)
+            elif side == 2:  # Смотрит влево
+                cx, cy = w_x1 - half_th, w_y1 + half_box_w
+                box = (cx - half_th, cx + half_th, cy - half_box_w, cy + half_box_w)
+            else:            # Смотрит назад
+                cx, cy = w_x1 + half_box_w, w_y1 - half_th
+                box = (cx - half_box_w, cx + half_box_w, cy - half_th, cy + half_th)
+
+            self.dyn_signs[idx] = {
+                "x": w_x1,
+                "y": w_y1,
+                "cx": cx,
+                "cy": cy,
+                "side": side,
+                "tex_id": int(tex_id),
+                "active": bool(int(visible)),
+                "box": box
+            }
+
+        # Пересобираем self.walls (статические стены + активные препятствия + активные знаки)
+        self.rebuild_walls_array()
+
+        # Подписка на топик смены знака и видимости: [индекс_щита, tex_id, visible]
+        self.sign_cmd_queue = queue.Queue()
+        self.create_subscription(
+            Int32MultiArray,
+            '/terminal/set_sign',
+            self.sign_cmd_callback,
+            10
+        )
+
+        # Очередь и подписка на топик включения/выключения препятствий
+        self.obs_cmd_queue = queue.Queue()
+        self.create_subscription(
+            Int32MultiArray,
+            '/terminal/set_obstacle',
+            self.obs_cmd_callback,
+            10
+        )
+
+                # Передаем оригинальный self.static_walls.
+        self.renderer = PandaRenderer(self,
+            self.cam_width, self.cam_height, self.static_walls,
+            road_sgn_poses, road_sgn_files, self.maze_height, self.maze_width, all_lines, aruco_mk,
+            sign_w, sign_h, aruco_w, aruco_h, tl_w, tl_h, tl_z, tl_poses
+        )
 
         # Радиус робота (запас безопасности от центра робота до стенки)
         self.robot_margin = 0.15
@@ -932,6 +1001,49 @@ class MockMoebiusMaze(Node):
 
         self.timer = self.create_simulator_timer(self.dt, self.update_loop)
         self.get_logger().info("Нода Moebius запущена (Разрешение камеры: 320x240, Векторный NumPy).")
+
+    def rebuild_walls_array(self):
+        """Склеивает статические стены, активные препятствия и активные знаки для лидара."""
+        active_boxes = []
+
+        if hasattr(self, 'dyn_obstacles'):
+            active_boxes.extend([obs["box"] for obs in self.dyn_obstacles.values() if obs["active"]])
+
+        if hasattr(self, 'dyn_signs'):
+            active_boxes.extend([sgn["box"] for sgn in self.dyn_signs.values() if sgn["active"]])
+
+        if active_boxes:
+            dyn_arr = np.array(active_boxes, dtype=np.float32)
+            self.walls = np.vstack([self.static_walls, dyn_arr]) if len(self.static_walls) > 0 else dyn_arr
+        else:
+            self.walls = self.static_walls.copy()
+
+    def sign_cmd_callback(self, msg: Int32MultiArray):
+        if len(msg.data) >= 3:
+            sign_idx = int(msg.data[0])
+            new_tex_id = int(msg.data[1])
+            is_visible = bool(int(msg.data[2]))
+
+            if sign_idx in self.dyn_signs:
+                self.dyn_signs[sign_idx]["tex_id"] = new_tex_id
+                self.dyn_signs[sign_idx]["active"] = is_visible
+                self.rebuild_walls_array()
+                self.sign_cmd_queue.put((sign_idx, new_tex_id, 1 if is_visible else 0))
+        else:
+            self.walls = self.static_walls.copy()
+
+    def obs_cmd_callback(self, msg: Int32MultiArray):
+        if len(msg.data) >= 2:
+            obs_idx = int(msg.data[0])
+            is_active = bool(int(msg.data[1]))
+
+            if obs_idx in self.dyn_obstacles:
+                # 1. Обновляем флаг — метод is_clear() подхватит его автоматически
+                self.dyn_obstacles[obs_idx]["active"] = is_active
+                # 2. Пересобираем массив self.walls для векторного лидара
+                self.rebuild_walls_array()
+                # 3. Отправляем команду в Panda3D для .show() / .hide()
+                self.obs_cmd_queue.put((obs_idx, 1 if is_active else 0))
 
     def tl_cmd_callback(self, msg: String):
         # Ожидаем формат "<индекс>:<фаза>", например "0:x_green" или "0,1,2,3:y_green"
@@ -1252,6 +1364,14 @@ class MockMoebiusMaze(Node):
                     if (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin):
                         return False
 
+        # 3. Проверка по активным дорожным знакам
+        if hasattr(self, 'dyn_signs'):
+            for sgn in self.dyn_signs.values():
+                if sgn["active"]:
+                    x1, x2, y1, y2 = sgn["box"]
+                    if (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin):
+                        return False
+
         return True
 
     def euler_to_quaternion(self, roll, pitch, yaw):
@@ -1350,35 +1470,61 @@ class MockMoebiusMaze(Node):
             txt.text = f"ID {int(aid)}"
             marker_array.markers.append(txt)
 
-        # === 3. ДОРОЖНЫЕ ЗНАКИ (Оранжевые стрелки) ===
-        sign_w = self.get_parameter('sign_width').get_parameter_value().double_value
-        half_sign_w = (sign_w + 0.10) / 2.0
-        yaw_map = {0: 0.0, 1: math.pi / 2.0, 2: math.pi, 3: -math.pi / 2.0}
+        # === ДОРОЖНЫЕ ЗНАКИ В RVIZ ===
+        if hasattr(self, 'dyn_signs'):
+            for idx, sgn in self.dyn_signs.items():
+                tex_id = sgn["tex_id"]
+                side = sgn["side"]
+                cx, cy = sgn["cx"], sgn["cy"]
 
-        for i in range(0, len(self.road_sgn_poses), 3):
-            sx, sy, side_idx = self.road_sgn_poses[i:i+3]
-            side = int(side_idx) % 4
-            w_x1, w_y1 = float(sx), float(sy)
+                # 1. Сам щит знака
+                m = Marker()
+                m.header.frame_id = frame
+                m.header.stamp = now
+                m.ns = "road_signs_shields"
+                m.id = idx
 
-            if side == 0:   cx, cy = w_x1 + half_th, w_y1 + half_sign_w
-            elif side == 1: cx, cy = w_x1 + half_sign_w, w_y1 + half_th
-            elif side == 2: cx, cy = w_x1 - half_th, w_y1 + half_sign_w
-            else:           cx, cy = w_x1 + half_sign_w, w_y1 - half_th
+                # 2. Текстовая подпись над щитом
+                txt = Marker()
+                txt.header.frame_id = frame
+                txt.header.stamp = now
+                txt.ns = "road_signs_labels"
+                txt.id = idx
 
-            yaw = yaw_map[side]
-            arr = Marker()
-            arr.header.frame_id = frame
-            arr.header.stamp = now
-            arr.ns = "road_signs"
-            arr.id = mid; mid += 1
-            arr.type = Marker.ARROW
-            arr.action = Marker.ADD
-            arr.pose.position.x, arr.pose.position.y, arr.pose.position.z = cx, cy, 0.5
-            arr.pose.orientation.z = math.sin(yaw / 2.0)
-            arr.pose.orientation.w = math.cos(yaw / 2.0)
-            arr.scale.x, arr.scale.y, arr.scale.z = 0.65, 0.18, 0.18
-            arr.color.r, arr.color.g, arr.color.b, arr.color.a = 1.0, 0.55, 0.0, 1.0
-            marker_array.markers.append(arr)
+                if sgn["active"]:
+                    m.action = Marker.ADD
+                    m.type = Marker.CUBE
+                    m.pose.position.x, m.pose.position.y, m.pose.position.z = cx, cy, 0.5
+                    m.pose.orientation.w = 1.0
+                    m.scale.x = 0.08 if side in (0, 2) else 0.45
+                    m.scale.y = 0.45 if side in (0, 2) else 0.08
+                    m.scale.z = 0.45
+
+                    # Синий щит для предписывающих (0..3), красный для запрещающих (4..6)
+                    if tex_id >= 4:
+                        m.color.r, m.color.g, m.color.b, m.color.a = 0.9, 0.1, 0.1, 1.0
+                    else:
+                        m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.45, 1.0, 1.0
+
+                    txt.action = Marker.ADD
+                    txt.type = Marker.TEXT_VIEW_FACING
+                    txt.pose.position.x, txt.pose.position.y, txt.pose.position.z = cx, cy, 1.1
+                    txt.pose.orientation.w = 1.0
+                    txt.scale.x = txt.scale.y = txt.scale.z = 0.35
+                    txt.color.r, txt.color.g, txt.color.b, txt.color.a = 0.1, 0.1, 0.1, 1.0
+
+                    # Берем короткое имя из списка файлов (без .png)
+                    if 0 <= tex_id < len(self.road_sgn_files):
+                        txt.text = self.road_sgn_files[tex_id].replace("sign_", "").replace(".png", "").upper()
+                    else:
+                        txt.text = f"SIGN {tex_id}"
+                else:
+                    # Если знак скрыт — убираем и щит, и текст с карты RViz
+                    m.action = Marker.DELETE
+                    txt.action = Marker.DELETE
+
+                marker_array.markers.append(m)
+                marker_array.markers.append(txt)
 
         # === 4. ЧЕТЫРЁХСТОРОННИЕ СВЕТОФОРЫ (центр 1-в-1 с лидаром + все 7 фаз counter_phase) ===
         tl_w = self.get_parameter('tl_width').get_parameter_value().double_value
@@ -1402,7 +1548,7 @@ class MockMoebiusMaze(Node):
             "off":        (0.25, 0.25, 0.25, 0.6),
         }
 
-        for idx, i in enumerate(range(0, len(self.tl_poses), 2)):
+        for idx, i in enumerate(range(0, len(self.tl_poses), 4)):
             tx = float(self.tl_poses[i]) + half_tl_w
             ty = float(self.tl_poses[i + 1]) + half_tl_w
             phase = self.tl_states.get(idx, "off")  # При загрузке сцены все выключены ("off")
@@ -1416,7 +1562,7 @@ class MockMoebiusMaze(Node):
             mx.id = mid; mid += 1
             mx.type = Marker.CUBE
             mx.action = Marker.ADD
-            mx.pose.position.x, mx.pose.position.y, mx.pose.position.z = tx, ty, 0.15
+            mx.pose.position.x, mx.pose.position.y, mx.pose.position.z = tx, ty, 0.55
             mx.pose.orientation.w = 1.0
             mx.scale.x, mx.scale.y, mx.scale.z = 0.55, 0.14, 0.25
             mx.color.r, mx.color.g, mx.color.b, mx.color.a = phase_colors[x_state]
@@ -1430,13 +1576,34 @@ class MockMoebiusMaze(Node):
             my.id = mid; mid += 1
             my.type = Marker.CUBE
             my.action = Marker.ADD
-            my.pose.position.x, my.pose.position.y, my.pose.position.z = tx, ty, 0.15
+            my.pose.position.x, my.pose.position.y, my.pose.position.z = tx, ty, 0.55
             my.pose.orientation.w = 1.0
             my.scale.x, my.scale.y, my.scale.z = 0.14, 0.55, 0.25
             my.color.r, my.color.g, my.color.b, my.color.a = phase_colors[y_state]
             marker_array.markers.append(my)
 
+        # === ДИНАМИЧЕСКИЕ ПРЕПЯТСТВИЯ В RVIZ ===
+        if hasattr(self, 'dyn_obstacles'):
+            for idx, obs in self.dyn_obstacles.items():
+                m = Marker()
+                m.header.frame_id = frame
+                m.header.stamp = now
+                m.ns = "dynamic_obstacles"
+                m.id = idx
 
+                if obs["active"]:
+                    m.action = Marker.ADD
+                    m.type = Marker.CUBE
+                    m.pose.position.x = obs["x"]
+                    m.pose.position.y = obs["y"]
+                    m.pose.position.z = 0.225  # Половина высоты 0.45 м
+                    m.pose.orientation.w = 1.0
+                    m.scale.x, m.scale.y, m.scale.z = 0.40, 0.40, 0.45
+                    m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.35, 0.0, 1.0
+                else:
+                    m.action = Marker.DELETE
+
+                marker_array.markers.append(m)
 
         if len(marker_array.markers) > 0:
             self.rviz_markers_pub.publish(marker_array)
